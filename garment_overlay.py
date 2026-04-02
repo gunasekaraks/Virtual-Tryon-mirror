@@ -8,6 +8,8 @@ import numpy as np
 class GarmentOverlay:
     def __init__(self, garments: Dict[str, np.ndarray]) -> None:
         self.garments = garments
+        self._smoothed_quad: Optional[np.ndarray] = None
+        self._smooth_alpha = 0.65
 
     @staticmethod
     def load_garments(garment_paths: Dict[str, str]) -> Dict[str, np.ndarray]:
@@ -43,27 +45,100 @@ class GarmentOverlay:
         hip_mid = (lh + rh) / 2.0
 
         shoulder_width = np.linalg.norm(rs - ls)
+        hip_width = np.linalg.norm(rh - lh)
         torso_height = np.linalg.norm(hip_mid - shoulder_mid)
 
-        # Scale factors are empirical defaults for dress PNGs.
-        target_w = max(int(shoulder_width * 2.1), 50)
-        target_h = max(int(torso_height * 2.8), 80)
+        if shoulder_width < 10 or torso_height < 20:
+            return frame_bgr
+
+        # Build a torso-oriented basis from shoulders and shoulder->hip direction.
+        x_axis = rs - ls
+        x_norm = np.linalg.norm(x_axis)
+        if x_norm < 1e-6:
+            return frame_bgr
+        x_axis /= x_norm
+
+        y_axis = hip_mid - shoulder_mid
+        y_norm = np.linalg.norm(y_axis)
+        if y_norm < 1e-6:
+            return frame_bgr
+        y_axis /= y_norm
+
+        # Use separate top/bottom widths to keep the dress shape closer to torso geometry.
+        top_half_w = max(shoulder_width * 0.66, 20.0)
+        bottom_half_w = max(max(hip_width, shoulder_width) * 0.85, top_half_w * 1.05)
+
+        top_y_offset = -0.08 * torso_height
+        bottom_y_offset = 0.28 * torso_height
+
+        target_quad = np.array(
+            [
+                shoulder_mid - x_axis * top_half_w + y_axis * top_y_offset,
+                shoulder_mid + x_axis * top_half_w + y_axis * top_y_offset,
+                hip_mid + x_axis * bottom_half_w + y_axis * bottom_y_offset,
+                hip_mid - x_axis * bottom_half_w + y_axis * bottom_y_offset,
+            ],
+            dtype=np.float32,
+        )
+
+        if self._smoothed_quad is None:
+            self._smoothed_quad = target_quad.copy()
+        else:
+            self._smoothed_quad = (
+                self._smooth_alpha * self._smoothed_quad
+                + (1.0 - self._smooth_alpha) * target_quad
+            )
 
         garment = self.garments[garment_name]
-        garment_resized = cv2.resize(garment, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        garment_bbox = self._visible_bbox(garment)
+        if garment_bbox is None:
+            return frame_bgr
 
-        dx = rs[0] - ls[0]
-        dy = rs[1] - ls[1]
-        angle_deg = math.degrees(math.atan2(dy, dx))
+        gx, gy, gw, gh = garment_bbox
+        src_quad = np.array(
+            [
+                [gx + gw * 0.20, gy + gh * 0.05],
+                [gx + gw * 0.80, gy + gh * 0.05],
+                [gx + gw * 0.88, gy + gh * 0.98],
+                [gx + gw * 0.12, gy + gh * 0.98],
+            ],
+            dtype=np.float32,
+        )
 
-        garment_rotated = self._rotate_rgba(garment_resized, angle_deg)
-
-        gh, gw = garment_rotated.shape[:2]
-        anchor_x = int(shoulder_mid[0] - gw / 2)
-        anchor_y = int(shoulder_mid[1] - gh * 0.22)
-
-        self._alpha_blend(frame_bgr, garment_rotated, anchor_x, anchor_y)
+        warped = self._warp_rgba_to_frame(garment, src_quad, self._smoothed_quad, frame_bgr.shape[1], frame_bgr.shape[0])
+        self._alpha_blend_fullframe(frame_bgr, warped)
         return frame_bgr
+
+    @staticmethod
+    def _visible_bbox(image_rgba: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+        alpha = image_rgba[:, :, 3]
+        ys, xs = np.where(alpha > 0)
+        if len(xs) == 0 or len(ys) == 0:
+            return None
+
+        x1 = int(xs.min())
+        y1 = int(ys.min())
+        x2 = int(xs.max())
+        y2 = int(ys.max())
+        return x1, y1, (x2 - x1 + 1), (y2 - y1 + 1)
+
+    @staticmethod
+    def _warp_rgba_to_frame(
+        garment_rgba: np.ndarray,
+        src_quad: np.ndarray,
+        dst_quad: np.ndarray,
+        out_w: int,
+        out_h: int,
+    ) -> np.ndarray:
+        matrix = cv2.getPerspectiveTransform(src_quad, dst_quad.astype(np.float32))
+        return cv2.warpPerspective(
+            garment_rgba,
+            matrix,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0, 0),
+        )
 
     @staticmethod
     def _rotate_rgba(image_rgba: np.ndarray, angle_deg: float) -> np.ndarray:
@@ -114,3 +189,12 @@ class GarmentOverlay:
         background_roi = background_bgr[y1:y2, x1:x2].astype(np.float32)
         blended = alpha * overlay_rgb + (1.0 - alpha) * background_roi
         background_bgr[y1:y2, x1:x2] = blended.astype(np.uint8)
+
+    @staticmethod
+    def _alpha_blend_fullframe(background_bgr: np.ndarray, overlay_rgba: np.ndarray) -> None:
+        overlay_rgb = overlay_rgba[:, :, :3].astype(np.float32)
+        alpha = (overlay_rgba[:, :, 3:4].astype(np.float32)) / 255.0
+
+        background_f = background_bgr.astype(np.float32)
+        blended = alpha * overlay_rgb + (1.0 - alpha) * background_f
+        background_bgr[:, :, :] = blended.astype(np.uint8)
